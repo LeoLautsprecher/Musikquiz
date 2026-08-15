@@ -1342,7 +1342,7 @@ function App() {
           ) : (
             <>
               <p style={{ fontSize: '1.05rem', marginTop: '8px', marginBottom: '16px', color: '#e6eef8' }}>
-                Wähle den Hauptordner deiner Musik (z. B. <strong>Music</strong>) über die Dateiauswahl.
+                Wähle den Hauptordner deiner Musik über die Dateiauswahl. Es werden keine Dateien ins Internet hochgeladen.
               </p>
               <div style={{ display: 'flex', gap: '12px', justifyContent: 'center', flexWrap: 'wrap' }}>
                 <button className="button accent" onClick={() => filePickerRef.current?.click()}>Ordner/Dateien auswählen</button>
