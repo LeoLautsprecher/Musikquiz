@@ -25,8 +25,24 @@ type SongIdentity = {
 
 type PlayedSongsRecord = Record<string, { artist: string; title: string; plays: number }>
 
+type SongCatalogStem = {
+  file: string
+  name: string
+}
+
+type SongCatalogEntry = {
+  sourcePrefix: string
+  title: string
+  artist: string
+  albumName?: string
+  releaseDate?: string
+  duration?: string
+  stems: SongCatalogStem[]
+}
+
 const PLAYED_SONGS_FILE = 'played-songs.json'
 const PLAYED_SONGS_STORAGE_KEY = 'playedSongs:v1'
+const SONG_CATALOG_FILE_RE = /^001[_-]songs[_-]catalog\.json$/i
 const YEAR_MIN = 1950
 const YEAR_MAX = 2030
 
@@ -193,6 +209,7 @@ function App() {
   const [yearMinFilter, setYearMinFilter] = useState(YEAR_MIN)
   const [yearMaxFilter, setYearMaxFilter] = useState(YEAR_MAX)
   const filePickerRef = useRef<HTMLInputElement | null>(null)
+  const [localStemFiles, setLocalStemFiles] = useState<Record<string, File>>({})
   const [localStemUrls, setLocalStemUrls] = useState<Record<string, string>>({})
   const [musicRootHandle, setMusicRootHandle] = useState<any | null>(null)
   const [playedSongs, setPlayedSongs] = useState<PlayedSongsRecord>({})
@@ -510,6 +527,29 @@ function App() {
     })
   }
 
+  function prepareLocalUrlsForSong(song: Song) {
+    setLocalStemUrls((prev) => {
+      const keepKeys = new Set(song.stems.map((stem) => stemKey(song.id, stem.file)))
+      const next: Record<string, string> = {}
+
+      for (const [key, url] of Object.entries(prev)) {
+        if (keepKeys.has(key)) next[key] = url
+        else {
+          try { URL.revokeObjectURL(url) } catch {}
+        }
+      }
+
+      for (const stem of song.stems) {
+        const key = stemKey(song.id, stem.file)
+        if (next[key]) continue
+        const file = localStemFiles[key]
+        if (file) next[key] = URL.createObjectURL(file)
+      }
+
+      return next
+    })
+  }
+
   // Generate a fixed accent color for mode buttons (same every app start)
   const modeButtonAccent = useMemo(() => {
     return `hsl(${Math.abs('modeButtons'.split('').reduce((a, b) => a + b.charCodeAt(0), 0)) % 360} 80% 60%)`
@@ -768,21 +808,16 @@ function App() {
   async function importPickedFiles(entries: PickedFile[], rootHandle?: any | null) {
     const audioEntries = entries.filter((e) => isAudioFilename(e.file.name))
     const lyricsEntries = entries.filter((e) => /\.txt$/i.test(e.file.name))
+    const catalogIndex = await readSongCatalogIndex(entries)
     setIsLoading(true)
-    setLoadProgress({ done: 0, total: audioEntries.length })
+    setLoadProgress({ done: 0, total: 0 })
 
     const grouped = new Map<string, {
       songFilePrefix: string
-      firstMetadata: {
-        artist: string
-        title: string
-        albumName?: string
-        releaseDate?: string
-      }
       folder: string
       files: Array<{ entry: PickedFile; stemName: string }>
-      durationSec?: number
     }>()
+
     for (const entry of entries) {
       if (!isAudioFilename(entry.file.name)) continue
 
@@ -793,71 +828,93 @@ function App() {
       const songFilePrefix = getSongPrefixFromFilename(entry.file.name)
       const groupKey = normalizeForKey(songFilePrefix)
 
-      const parsed = await parseAudioMetadata(entry.file)
-      setLoadProgress((prev) => ({ ...prev, done: prev.done + 1 }))
-
       if (!grouped.has(groupKey)) {
         grouped.set(groupKey, {
           songFilePrefix,
-          firstMetadata: {
-            artist: parsed.artist,
-            title: parsed.title,
-            albumName: parsed.albumName,
-            releaseDate: parsed.releaseDate,
-          },
           folder,
           files: [],
-          durationSec: parsed.durationSec ?? undefined,
         })
       }
 
       const group = grouped.get(groupKey)!
-      group.files.push({ entry, stemName: parsed.stemName })
-      if (!group.firstMetadata.albumName && parsed.albumName) group.firstMetadata.albumName = parsed.albumName
-      if (!group.firstMetadata.releaseDate && parsed.releaseDate) group.firstMetadata.releaseDate = parsed.releaseDate
-      if (parsed.durationSec && (!group.durationSec || parsed.durationSec > group.durationSec)) {
-        group.durationSec = parsed.durationSec
-      }
+      group.files.push({ entry, stemName: extractStemName(entry.file.name) })
     }
 
     const songs: Song[] = []
     const metadataMap: Record<string, Metadata | null> = {}
-    const nextUrls: Record<string, string> = {}
+    const nextFiles: Record<string, File> = {}
 
-    const sortedSongs = Array.from(grouped.values()).sort((a, b) => {
-      const artistCmp = a.firstMetadata.artist.localeCompare(b.firstMetadata.artist)
+    const sortedSongs = Array.from(grouped.entries()).sort(([aKey, a], [bKey, b]) => {
+      const aMeta = catalogIndex[aKey]
+      const bMeta = catalogIndex[bKey]
+      const aArtist = (aMeta?.artist || '').toLowerCase()
+      const bArtist = (bMeta?.artist || '').toLowerCase()
+      const artistCmp = aArtist.localeCompare(bArtist)
       if (artistCmp !== 0) return artistCmp
-      return a.firstMetadata.title.localeCompare(b.firstMetadata.title)
+
+      const aTitle = (aMeta?.title || a.songFilePrefix).toLowerCase()
+      const bTitle = (bMeta?.title || b.songFilePrefix).toLowerCase()
+      return aTitle.localeCompare(bTitle)
     })
 
-    for (const group of sortedSongs) {
+    setLoadProgress({ done: 0, total: sortedSongs.length })
+
+    for (const [groupKey, group] of sortedSongs) {
       group.files.sort((a, b) => a.stemName.localeCompare(b.stemName))
 
+      const catalogEntry = catalogIndex[groupKey]
+      const catalogStemNames = new Map<string, string>()
+      if (catalogEntry) {
+        for (const stem of catalogEntry.stems) {
+          catalogStemNames.set(stem.file.toLowerCase(), stem.name)
+        }
+      }
+
+      let resolvedArtist = catalogEntry?.artist || 'Unbekannt'
+      let resolvedTitle = catalogEntry?.title || group.songFilePrefix
+      let resolvedAlbumName = catalogEntry?.albumName
+      let resolvedReleaseDate = catalogEntry?.releaseDate
+      let resolvedDuration = catalogEntry?.duration || '-'
+
+      if (!catalogEntry) {
+        const firstAudioFile = group.files[0]?.entry.file
+        if (firstAudioFile) {
+          const parsed = await parseAudioMetadata(firstAudioFile)
+          resolvedArtist = parsed.artist
+          resolvedTitle = parsed.title
+          resolvedAlbumName = parsed.albumName
+          resolvedReleaseDate = parsed.releaseDate
+          resolvedDuration = parsed.durationSec ? toDurationString(parsed.durationSec) : '-'
+        }
+      }
+
       const stems = group.files.map(({ entry, stemName }) => {
-        const url = URL.createObjectURL(entry.file)
+        const catalogStemName = catalogStemNames.get(entry.file.name.toLowerCase())
         const id = slug(group.songFilePrefix)
-        nextUrls[stemKey(id, entry.file.name)] = url
+        nextFiles[stemKey(id, entry.file.name)] = entry.file
         return {
-          name: stemName,
+          name: catalogStemName || stemName,
           file: entry.file.name,
         }
       })
 
       const id = slug(group.songFilePrefix)
-      songs.push({ id, title: group.firstMetadata.title, folder: group.folder, stems })
+      songs.push({ id, title: resolvedTitle, folder: group.folder, stems })
 
       metadataMap[id] = {
-        artist: group.firstMetadata.artist,
-        title: group.firstMetadata.title,
+        artist: resolvedArtist,
+        title: resolvedTitle,
         trackCount: stems.length,
-        duration: group.durationSec ? toDurationString(group.durationSec) : '-',
-        releaseDate: group.firstMetadata.releaseDate,
-        albumName: group.firstMetadata.albumName,
+        duration: resolvedDuration,
+        releaseDate: resolvedReleaseDate,
+        albumName: resolvedAlbumName,
       }
+
+      setLoadProgress((prev) => ({ ...prev, done: prev.done + 1 }))
     }
 
     resetLocalStemUrls()
-    setLocalStemUrls(nextUrls)
+    setLocalStemFiles(nextFiles)
     setSongsList(songs)
     setAllMetadata(metadataMap)
     setAllPreviewAvailable({})
@@ -927,6 +984,7 @@ function App() {
   }
 
   function handleSelectSong(song: Song) {
+    prepareLocalUrlsForSong(song)
     setSongTab('stems')
     setVocalsEnabled(false)
     setPlayCount(getPlayCountForSong(song))
@@ -1522,7 +1580,12 @@ function App() {
 
             <div className="play-panel">
               <div className="play-controls">
-                <button className="button primary play-button" onClick={togglePlay} aria-label={isPlaying ? 'Pause' : 'Play'}>
+                <button
+                  className="button primary play-button"
+                  onClick={togglePlay}
+                  aria-label={isPlaying ? 'Pause' : 'Play'}
+                  disabled={audioLoadState.loading}
+                >
                   {isPlaying ? <PauseIcon /> : <PlayIcon />}
                 </button>
                 <input
@@ -1539,6 +1602,18 @@ function App() {
                   {formatTime(progress)} / {formatTime(duration)}
                 </div>
               </div>
+
+              {audioLoadState.loading && (
+                <div className="song-loading-panel" role="status" aria-live="polite">
+                  <div className="song-loading-track">
+                    <div
+                      className="song-loading-fill"
+                      style={{ width: audioLoadState.total > 0 ? `${Math.round((audioLoadState.done / audioLoadState.total) * 100)}%` : '0%' }}
+                    />
+                  </div>
+                  <p className="song-loading-label">Lade Spuren… {audioLoadState.done} / {audioLoadState.total}</p>
+                </div>
+              )}
 
               <div className="score-row">
                 <button className="button accent" onClick={() => incrementPlayCount(selectedSong.id)}>
@@ -1826,6 +1901,60 @@ function extractStemName(filename: string) {
   const stemPart = filename.replace(/\.[^.]+$/, '').match(/_STEM_(.+)$/i)?.[1]
   if (stemPart) return stemPart.replace(/[_-]+/g, ' ').trim()
   return prettyStemName(filename)
+}
+
+async function readSongCatalogIndex(entries: PickedFile[]): Promise<Record<string, SongCatalogEntry>> {
+  const catalogEntry = entries.find((entry) => SONG_CATALOG_FILE_RE.test(entry.file.name))
+  if (!catalogEntry) return {}
+
+  try {
+    const raw = await catalogEntry.file.text()
+    const parsed = JSON.parse(raw)
+    return parseSongCatalogIndex(parsed)
+  } catch {
+    return {}
+  }
+}
+
+function parseSongCatalogIndex(input: unknown): Record<string, SongCatalogEntry> {
+  const rows = Array.isArray(input)
+    ? input
+    : (Array.isArray((input as any)?.songs) ? (input as any).songs : [])
+
+  const index: Record<string, SongCatalogEntry> = {}
+  for (const row of rows) {
+    if (!row || typeof row !== 'object') continue
+
+    const sourcePrefix = sanitizeTagValue((row as any).sourcePrefix)
+      || sanitizeTagValue((row as any).songFilePrefix)
+      || sanitizeTagValue((row as any).title)
+
+    if (!sourcePrefix) continue
+
+    const stemsRaw = Array.isArray((row as any).stems) ? (row as any).stems : []
+    const stems: SongCatalogStem[] = stemsRaw
+      .map((stem: any) => {
+        const file = sanitizeTagValue(stem?.file)
+        const name = sanitizeTagValue(stem?.name)
+        if (!file) return null
+        return { file, name: name || extractStemName(file) }
+      })
+      .filter((stem: SongCatalogStem | null): stem is SongCatalogStem => !!stem)
+
+    const entry: SongCatalogEntry = {
+      sourcePrefix,
+      title: sanitizeTagValue((row as any).title) || sourcePrefix,
+      artist: sanitizeTagValue((row as any).artist) || 'Unbekannt',
+      albumName: sanitizeTagValue((row as any).albumName),
+      releaseDate: sanitizeTagValue((row as any).releaseDate),
+      duration: sanitizeTagValue((row as any).duration),
+      stems,
+    }
+
+    index[normalizeForKey(sourcePrefix)] = entry
+  }
+
+  return index
 }
 
 async function readJsMediaTags(file: File): Promise<any> {
