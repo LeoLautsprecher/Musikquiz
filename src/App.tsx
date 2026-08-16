@@ -3,6 +3,8 @@ import { flushSync } from 'react-dom'
 import WaveSurfer from 'wavesurfer.js'
 import * as jsmediatags from 'jsmediatags/dist/jsmediatags.min.js'
 import type { Song } from './data/songs'
+import { decryptDownloadLink, type EncryptedLinkFile } from './downloadLink'
+import logoUrl from '../Icons/Logo.png'
 
 type Metadata = {
   artist: string
@@ -234,6 +236,13 @@ function App() {
   // always dark mode
   const [darkMode] = useState(true)
 
+  // Encrypted OneDrive download link (safe to publish, useless without the password)
+  const [downloadLinkFile, setDownloadLinkFile] = useState<EncryptedLinkFile | null>(null)
+  const [downloadPasswordInput, setDownloadPasswordInput] = useState('')
+  const [downloadUnlockedUrl, setDownloadUnlockedUrl] = useState<string | null>(null)
+  const [downloadUnlockError, setDownloadUnlockError] = useState<string | null>(null)
+  const [downloadUnlocking, setDownloadUnlocking] = useState(false)
+
   // dynamic year bounds derived from loaded songs
   const [dataYearMin, setDataYearMin] = useState(YEAR_MIN)
   const [dataYearMax, setDataYearMax] = useState(YEAR_MAX)
@@ -452,6 +461,11 @@ function App() {
   
   useSongEffects(selectedSong, allMetadata, setMetadata, setPreviewAvailable)
 
+  // Screens share one scroll container; jump back to the top on every screen change.
+  useEffect(() => {
+    window.scrollTo(0, 0)
+  }, [librarySelected, gameMode, selectedSong])
+
   useEffect(() => {
     pushDiagnostic('info', 'App gestartet', { userAgent: navigator.userAgent })
 
@@ -485,6 +499,40 @@ function App() {
       })
     }
   }, [localStemUrls])
+
+  useEffect(() => {
+    let cancelled = false
+
+    fetch(`${import.meta.env.BASE_URL}download-link.json`)
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data) => {
+        if (!cancelled && data) setDownloadLinkFile(data)
+      })
+      .catch(() => { /* feature simply stays hidden */ })
+
+    return () => { cancelled = true }
+  }, [])
+
+  // Internal-only: append ?devmusic=1 to the dev server URL to auto-load a Music/ sample, no UI button.
+  useEffect(() => {
+    if (!import.meta.env.DEV) return
+    if (new URLSearchParams(window.location.search).get('devmusic') !== '1') return
+    void loadDevMusicFolder()
+  }, [])
+
+  async function handleUnlockDownloadLink() {
+    if (!downloadLinkFile || !downloadPasswordInput) return
+    setDownloadUnlocking(true)
+    setDownloadUnlockError(null)
+    try {
+      const url = await decryptDownloadLink(downloadLinkFile, downloadPasswordInput)
+      setDownloadUnlockedUrl(url)
+    } catch {
+      setDownloadUnlockError('Falsches Passwort.')
+    } finally {
+      setDownloadUnlocking(false)
+    }
+  }
 
   function stemKey(songId: string, stemFile: string) {
     return `${songId}::${stemFile}`
@@ -550,34 +598,6 @@ function App() {
     })
   }
 
-  // Generate a fixed accent color for mode buttons (same every app start)
-  const modeButtonAccent = useMemo(() => {
-    return `hsl(${Math.abs('modeButtons'.split('').reduce((a, b) => a + b.charCodeAt(0), 0)) % 360} 80% 60%)`
-  }, [])
-
-  // palette of at least 20 accent colors
-  const PALETTE = useMemo(() => {
-    const n = 20
-    const arr: string[] = []
-    for (let i = 0; i < n; i++) arr.push(`hsl(${Math.round((i * 360) / n)} 80% 60%)`)
-    return arr
-  }, [])
-
-  // map song id -> accent color (based on current displayed order)
-  const accentMap = useMemo(() => {
-    const map: Record<string, string> = {}
-    const list = [...songsList]
-    list.sort((a, b) => {
-      const ma = allMetadata[a.id]?.artist ?? ''
-      const mb = allMetadata[b.id]?.artist ?? ''
-      return ma.localeCompare(mb)
-    })
-    for (let i = 0; i < list.length; i++) {
-      map[list[i].id] = PALETTE[i % PALETTE.length]
-    }
-    return map
-  }, [songsList, allMetadata, PALETTE])
-
   useEffect(() => {
     waveformInstancesRef.current.forEach((instance) => instance.destroy())
     waveformInstancesRef.current = []
@@ -590,9 +610,8 @@ function App() {
       const container = waveformContainersRef.current[idx]
       if (!container) return
 
-      const accent = accentFor(selectedSong.id)
-      const hue = accentHue(selectedSong.id)
-      const darkAccent = `hsl(${hue} 80% 45%)`
+      const accent = SONG_ACCENT
+      const darkAccent = SONG_ACCENT_DIM
       const white = 'rgba(255,255,255,1)'
       const gray = 'rgba(255,255,255,0.24)'
       // determine initial enabled state (fallback to first stem)
@@ -765,25 +784,21 @@ function App() {
     }
   }
 
-  // accent color generation per song id
-  function accentFor(id: string) {
-    return accentMap[id] || `hsl(${accentHue(id)} 80% 60%)`
+  // Song pages always use the gold brand accent (uniform across all songs)
+  function accentFor(_id: string) {
+    return SONG_ACCENT
   }
 
-  function accentHue(id: string) {
-    let h = 0
-    for (let i = 0; i < id.length; i++) h = (h * 31 + id.charCodeAt(i)) % 360
-    return h
+  function accentHue(_id: string) {
+    return SONG_ACCENT_HUE
   }
 
   // update waveform colors for a given stem index
   function updateWaveformColors(idx: number, enabled: boolean) {
     const ws = waveformInstancesRef.current[idx]
     if (!ws) return
-    const hue = selectedSong ? accentHue(selectedSong.id) : 190
-    const accent = selectedSong ? accentFor(selectedSong.id) : `hsl(${hue} 80% 60%)`
-    // derive darkAccent from the selected accent so the faded color matches the same hue
-    const darkAccent = typeof accent === 'string' ? accent.replace(/60%/, '45%') : `hsl(${hue} 80% 45%)`
+    const accent = SONG_ACCENT
+    const darkAccent = SONG_ACCENT_DIM
     const white = 'rgba(255,255,255,1)'
     const gray = 'rgba(255,255,255,0.24)'
 
@@ -860,7 +875,7 @@ function App() {
     setLoadProgress({ done: 0, total: sortedSongs.length })
 
     for (const [groupKey, group] of sortedSongs) {
-      group.files.sort((a, b) => a.stemName.localeCompare(b.stemName))
+      group.files.sort((a, b) => compareStemNames(a.stemName, b.stemName))
 
       const catalogEntry = catalogIndex[groupKey]
       const catalogStemNames = new Map<string, string>()
@@ -981,6 +996,28 @@ function App() {
     setMusicRootHandle(null)
     await importPickedFiles(entries, null)
     evt.target.value = ''
+  }
+
+  // Dev-only: loads a handful of songs from Music/ via the local dev server (fast, for screenshots/testing).
+  async function loadDevMusicFolder() {
+    setIsLoading(true)
+    try {
+      const listRes = await fetch('/__dev-music/list.json?songs=8')
+      const relativePaths: string[] = await listRes.json()
+
+      const entries: PickedFile[] = []
+      for (const relativePath of relativePaths) {
+        const fileRes = await fetch(`/__dev-music/file?path=${encodeURIComponent(relativePath)}`)
+        const blob = await fileRes.blob()
+        const name = relativePath.split('/').pop() || relativePath
+        entries.push({ file: new File([blob], name), relativePath: `Music/${relativePath}` })
+      }
+
+      setMusicRootHandle(null)
+      await importPickedFiles(entries, null)
+    } finally {
+      setIsLoading(false)
+    }
   }
 
   function handleSelectSong(song: Song) {
@@ -1364,7 +1401,7 @@ function App() {
     })
   }, [stemEnabled])
 
-  const selectedAccent = selectedSong ? accentFor(selectedSong.id) : 'hsl(190 80% 60%)'
+  const selectedAccent = SONG_ACCENT
   const progressPct = duration && duration > 0 ? Math.min(100, Math.max(0, (progress / duration) * 100)) : 0
   const visibilityTransition = gameMode === 'random' ? 'none' : 'opacity 200ms, filter 200ms'
 
@@ -1382,7 +1419,8 @@ function App() {
 
       {!librarySelected && (
         <div style={{ textAlign: 'center' }}>
-          <h1>Leos Musikquiz</h1>
+          <img src={logoUrl} alt="" className="app-logo" />
+          <h1>Spur für Spur</h1>
           {isLoading ? (
             <div className="loading-panel">
               <div className="loading-bar-track">
@@ -1405,6 +1443,43 @@ function App() {
               <div style={{ display: 'flex', gap: '12px', justifyContent: 'center', flexWrap: 'wrap' }}>
                 <button className="button accent" onClick={() => filePickerRef.current?.click()}>Ordner/Dateien auswählen</button>
               </div>
+
+              {downloadLinkFile && (
+                <div className="download-link-panel">
+                  {downloadUnlockedUrl ? (
+                    <a
+                      href={downloadUnlockedUrl}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="button accent"
+                    >
+                      Musik-Ordner öffnen
+                    </a>
+                  ) : (
+                    <>
+                      <p className="download-link-hint">Musik-Download (passwortgeschützt)</p>
+                      <div style={{ display: 'flex', gap: '8px', justifyContent: 'center', flexWrap: 'wrap' }}>
+                        <input
+                          type="password"
+                          value={downloadPasswordInput}
+                          onChange={(e) => setDownloadPasswordInput(e.target.value)}
+                          onKeyDown={(e) => { if (e.key === 'Enter') handleUnlockDownloadLink() }}
+                          placeholder="Passwort"
+                          className="download-link-input"
+                        />
+                        <button
+                          className="button"
+                          onClick={handleUnlockDownloadLink}
+                          disabled={downloadUnlocking || !downloadPasswordInput}
+                        >
+                          {downloadUnlocking ? 'Prüfe…' : 'Entsperren'}
+                        </button>
+                      </div>
+                      {downloadUnlockError && <p className="download-link-error">{downloadUnlockError}</p>}
+                    </>
+                  )}
+                </div>
+              )}
             </>
           )}
         </div>
@@ -1413,7 +1488,7 @@ function App() {
       {/* Mode Selection Screen */}
       {librarySelected && gameMode === null && (
         <div style={{ textAlign: 'center' }}>
-          <h1>Leos Musikquiz</h1>
+          <h1>Spur für Spur</h1>
           <p style={{ fontSize: '1.2rem', marginTop: '8px', marginBottom: '24px', color: '#e6eef8' }}>Auf Spuren der Musik</p>
 
           <div className="year-filter-panel">
@@ -1480,7 +1555,7 @@ function App() {
       {librarySelected && gameMode === 'selection' && !selectedSong && (
         <div className="song-list table-style">
           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '16px' }}>
-            <h1>Leos Musikquiz</h1>
+            <h1>Spur für Spur</h1>
             <button className="back-button" onClick={() => setGameMode(null)}>
               ← Zurück
             </button>
@@ -1903,6 +1978,21 @@ function extractStemName(filename: string) {
   return prettyStemName(filename)
 }
 
+// Fixed display order; anything not in this list is sorted alphabetically underneath.
+const STEM_ORDER = ['drums', 'bass', 'guitar', 'piano', 'other', 'vocals']
+
+function stemSortRank(name: string): number {
+  const normalized = name.trim().toLowerCase()
+  const idx = STEM_ORDER.indexOf(normalized)
+  return idx === -1 ? STEM_ORDER.length : idx
+}
+
+function compareStemNames(a: string, b: string): number {
+  const rankDiff = stemSortRank(a) - stemSortRank(b)
+  if (rankDiff !== 0) return rankDiff
+  return a.localeCompare(b)
+}
+
 async function readSongCatalogIndex(entries: PickedFile[]): Promise<Record<string, SongCatalogEntry>> {
   const catalogEntry = entries.find((entry) => SONG_CATALOG_FILE_RE.test(entry.file.name))
   if (!catalogEntry) return {}
@@ -2188,6 +2278,11 @@ function getPreferredInitialStemIndex(song: Song): number {
 function clamp(value: number, min: number, max: number) {
   return Math.min(max, Math.max(min, value))
 }
+
+// Song pages (list rows, stems, lyrics) always use this fixed gold brand accent.
+const SONG_ACCENT = 'hsl(43 90% 47%)'
+const SONG_ACCENT_DIM = 'hsl(43 70% 32%)'
+const SONG_ACCENT_HUE = 43
 
 async function writeTextWithFallback(text: string) {
   // Preferred path for secure contexts.

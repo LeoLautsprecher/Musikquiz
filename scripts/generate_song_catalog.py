@@ -18,6 +18,15 @@ except Exception as exc:  # pragma: no cover
 
 AUDIO_EXTS = {".mp3", ".wav", ".flac", ".ogg", ".m4a", ".aac", ".opus"}
 
+# Fixed display order; anything else is sorted alphabetically underneath.
+STEM_ORDER = ["drums", "bass", "guitar", "piano", "other", "vocals"]
+
+
+def stem_sort_key(name: str) -> tuple[int, str]:
+    normalized = name.strip().lower()
+    rank = STEM_ORDER.index(normalized) if normalized in STEM_ORDER else len(STEM_ORDER)
+    return (rank, normalized)
+
 
 @dataclass
 class StemRow:
@@ -161,7 +170,7 @@ def build_catalog_rows(music_dir: Path) -> list[SongRow]:
 
     rows = list(grouped.values())
     for row in rows:
-        row.stems.sort(key=lambda stem: stem.name.lower())
+        row.stems.sort(key=lambda stem: stem_sort_key(stem.name))
 
     rows.sort(key=lambda row: (row.artist.lower(), row.title.lower()))
     return rows

@@ -6,6 +6,19 @@ const MUSIC_DIR = path.resolve(__dirname, '..', 'Music')
 const OUT_DIR = path.resolve(__dirname, '..', 'public')
 const OUT_FILE = path.join(OUT_DIR, 'songs.json')
 
+// Fixed display order; anything else is sorted alphabetically underneath.
+const STEM_ORDER = ['drums', 'bass', 'guitar', 'piano', 'other', 'vocals']
+
+function compareStemNames(a, b) {
+  const rankOf = (name) => {
+    const idx = STEM_ORDER.indexOf(name.trim().toLowerCase())
+    return idx === -1 ? STEM_ORDER.length : idx
+  }
+  const rankDiff = rankOf(a) - rankOf(b)
+  if (rankDiff !== 0) return rankDiff
+  return a.localeCompare(b)
+}
+
 function slug(str) {
   return str
     .toLowerCase()
@@ -137,7 +150,7 @@ async function scan() {
   })
 
   for (const group of sortedGroups) {
-    group.stems.sort((a, b) => a.name.localeCompare(b.name))
+    group.stems.sort((a, b) => compareStemNames(a.name, b.name))
     const id = slug(`${group.artist}-${group.title}`)
     songs.push({
       id,
